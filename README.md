@@ -63,8 +63,8 @@
 ### 桌面浏览器
 
 1. 安装 [Tampermonkey](https://www.tampermonkey.net/)（或 Violentmonkey）。
-2. 打开仓库中的 `PredictPreload-0.9.9.user.js` 文件页，点击 **Raw / 下载**。
-3. Tampermonkey 弹出安装页，确认安装即可。
+2. 打开稳定安装地址 [`PredictPreload.user.js`](https://raw.githubusercontent.com/hehky/PredictPreload/main/PredictPreload.user.js)（文件名不带版本号，始终指向最新版）。
+3. Tampermonkey 弹出安装页，确认安装即可。之后脚本管理器会按 `@updateURL` 自动检查新版本，无需手动重装。
 
 ### 安卓
 
