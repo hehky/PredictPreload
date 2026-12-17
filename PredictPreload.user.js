@@ -1,8 +1,11 @@
 // ==UserScript==
 // @name         预测预载·五环版 PredictPreload
 // @namespace    hark.predict-preload
-// @version      0.9.9
-// @description  链接当向量，套五环。v0.9 内部结构模块（默认关）。v0.9.6 短端点补连字符与两词按钮。v0.9.7 修 refreshGeo/结构分页/跨轮限额/幂等。v0.9.8 候选集保留全集并标 ok/why、标题式动作端点不再放行、多分页/剧集高亮按正文优先页码匹配。v0.9.9 bfcache 返回（pageshow persisted）重置本页状态，结构/冷启动记账不再漏后退页。
+// @version      0.10.2
+// @description  链接当向量，套五环。v0.9 内部结构模块（默认关）。v0.9.6 短端点补连字符与两词按钮。v0.9.7 修 refreshGeo/结构分页/跨轮限额/幂等。v0.9.8 候选集保留全集并标 ok/why、标题式动作端点不再放行、多分页/剧集高亮按正文优先页码匹配。v0.9.9 bfcache 返回重置本页状态。v0.10.0 菜单 18→8。v0.10.1 导出恢复 rel/why/bright，菜单显示开关状态。v0.10.2 低风险批：scroll 不占 L1 预算/汇总记账/防重复记胜，nav 降权，转移乘子封顶 1.25，ban 下载与认证路径，剥追踪参数，cold miss 只学 Top-1。
+// @updateURL    https://raw.githubusercontent.com/hehky/PredictPreload/main/PredictPreload.user.js
+// @downloadURL  https://raw.githubusercontent.com/hehky/PredictPreload/main/PredictPreload.user.js
+// @supportURL   https://github.com/hehky/PredictPreload/issues
 // @match        *://*/*
 // @exclude      *://*.alipay.com/*
 // @exclude      *://*.paypal.com/*
@@ -16,10 +19,6 @@
 // @exclude      *://*.cmbchina.com/*
 // @exclude      *://*.psbc.com/*
 // @exclude      *://*.gov.cn/*
-// @license      MIT
-// @updateURL    https://raw.githubusercontent.com/hehky/PredictPreload/main/PredictPreload.user.js
-// @downloadURL  https://raw.githubusercontent.com/hehky/PredictPreload/main/PredictPreload.user.js
-// @supportURL   https://github.com/hehky/PredictPreload/issues
 // @run-at       document-idle
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -119,11 +118,12 @@
     function num(x) { return (typeof x === 'number' && isFinite(x)) ? x : 0; }
     function safeKey(k) { return k !== '__proto__' && k !== 'constructor' && k !== 'prototype'; }
     // 学习库只存“路径 + 参数名”，剥掉 sid/key 等查询值
+    var TRACK_PARAMS = { sca_esv: 1, sxsrf: 1, fbs: 1, ved: 1, sion_id: 1, attack_key: 1, pp: 1, utm_source: 1, utm_medium: 1, utm_campaign: 1, utm_term: 1, utm_content: 1, fbclid: 1, gclid: 1 };
     function anchorKey(href) {
         try {
             var u = new URL(href, (typeof location !== 'undefined') ? location.href : undefined);
             var q = [];
-            u.searchParams.forEach(function (v, k) { q.push(k); });
+            u.searchParams.forEach(function (v, k) { if (!TRACK_PARAMS[k.toLowerCase()]) q.push(k); });
             q.sort();
             return u.origin + u.pathname + (q.length ? '?' + q.join('&') : '');
         } catch (e) { return href; }
@@ -147,7 +147,7 @@
             return s;
         });
         var q = [];
-        u.searchParams.forEach(function (v, k) { if (q.indexOf(k) < 0) q.push(k); });
+        u.searchParams.forEach(function (v, k) { if (!TRACK_PARAMS[k.toLowerCase()] && q.indexOf(k) < 0) q.push(k); });
         q.sort();
         return segs.join('/') + (q.length ? '?' + q.join('&') : '');
     }
@@ -262,6 +262,12 @@
         if (!hit) return;
         var L = this.db.log = this.db.log || [];
         L.push({ id: uid(), t: this.now(), href: href, mode: 'scroll', hit: true, pre: S.pre });
+    };
+
+    Brain.prototype.logScrollSum = function (href, prePage, hitPage) {
+        var S = this.db.S;
+        var L = this.db.log = this.db.log || [];
+        L.push({ id: uid(), t: this.now(), href: href, mode: 'scrollsum', hit: hitPage > 0, pre: S.pre, prePage: prePage, hitPage: hitPage, missPage: Math.max(0, prePage - hitPage) });
     };
 
     Brain.prototype.learn = function (pred, hit) {
@@ -410,6 +416,7 @@
         var c = (row.c || {})[to], K = Math.max(1, Object.keys(row.c || {}).length);
         return (num(c) + 0.5) / (num(row.n) + 0.5 * K);  // 加性平滑
     }
+    function transMul(table, from, to) { return 0.5 + Math.min(transProb(table, from, to), 0.75); }
     function mergeTrans(a, b) {
         var out = {};
         [a, b].forEach(function (t) {
@@ -463,6 +470,9 @@
     }
     function banUrl(u) {
         if (!u) return true;
+        if (/\.(?:zip|rar|7z|tar\.gz|tgz|exe|dmg|apk|pdf|mp4|m3u8)$/i.test(u.pathname)) return true;
+        if (/^\/(?:api|auth|oauth)(?:\/|$)/i.test(u.pathname)) return true;
+        if (/^\/(?:login|signup|sign-up|register|forgot-password|edit)(?:\/|$)/i.test(u.pathname)) return true;
         if (/^\/(?:mail|webmail)\//i.test(u.pathname)) return true;   // 网页邮箱：预取可能把信标为已读
         if (CFG.BAN_URL.test(u.pathname + u.search)) return true;
         var segs = u.pathname.split('/').filter(Boolean), last = segs.length ? segs[segs.length - 1] : '';
@@ -477,7 +487,7 @@
         Brain: Brain, pattern: pattern, words: words, rankBand: rankBand, vecKey: vecKey,
         dimSim: dimSim, weighted: weighted, copy: copy, mergeDb: mergeDb, mergeEntry: mergeEntry,
         anchorKey: anchorKey, transProb: transProb, mergeTrans: mergeTrans, mergePrice: mergePrice,
-        shortEndpointBan: shortEndpointBan, banUrl: banUrl, CFG: CFG
+        shortEndpointBan: shortEndpointBan, banUrl: banUrl, transMul: transMul, CFG: CFG
     };
     if (typeof module !== 'undefined' && module.exports && typeof document === 'undefined') { module.exports = CORE; return; }
 
@@ -696,6 +706,7 @@
     var settled = {};
     var clickedHref = null;
     var pageHit = false;
+    var scrollHitN = 0, lastHitClick = { href: null, t: 0 }, curPageHref = location.href;
     var SID = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
     function loadP() { var a = gmGet(pkey(location.host), []); return Array.isArray(a) ? a : []; }
@@ -746,6 +757,7 @@
         hitClick(a, u);
     }
     function hitClick(a, u) {
+        if (lastHitClick.href === u.href && Date.now() - lastHitClick.t < 1500) return;
         recordTrans(FROM(), pattern(u));
         if (stats.struct[u.href]) stats.structHit[u.href] = 1;
         var v = vecOf(a, u), day = localDay();
@@ -771,6 +783,10 @@
                 }, true, u.href);
             }
         });
+        if (brainCommitted) {
+            lastHitClick = { href: u.href, t: Date.now() };
+            if (scrollPre && scrollPre[u.href]) { scrollHitN++; delete scrollPre[u.href]; }
+        }
         if (brainCommitted && cold) delete stats.coldInfo[u.href];
         if (brainCommitted && stats.struct[u.href]) delete stats.struct[u.href];   // 结构命中已落日志，销账防重复
         if (!brainCommitted) return;   // 写库失败：不销账，保证下次还能再学
@@ -1421,9 +1437,11 @@
             var coldMiss = Object.keys(stats.coldInfo || {}).filter(function (h) { return h !== clickedHref; });
             var structMiss = Object.keys(stats.struct || {}).filter(function (h) { return h !== clickedHref && !stats.structHit[h]; });
             if (coldMiss.length || structMiss.length) withBrain(function (b) {
+                var topCold = coldMiss.slice().sort(function (x, y) { return (stats.coldInfo[y].score || 0) - (stats.coldInfo[x].score || 0); })[0];
                 coldMiss.forEach(function (h) {
                     var ci = stats.coldInfo[h];
                     b.logOutcome({ key: ci.j ? ci.j.key : 'cold', ds: ci.j ? ci.j.ds : null, sim: ci.j ? ci.j.sim : ci.score, b: ci.j ? ci.j.b : 0, score: ci.score, tier: ci.j ? ci.j.tier : '冷启动', mode: 'cold' }, false, h);
+                    if (h === topCold && ci.j && ci.j.ds) b.learn(ci.j, false);
                 });
                 structMiss.forEach(function (h) {
                     var st = stats.struct[h];
@@ -1433,6 +1451,11 @@
                     }, false, h);
                 });
             });
+        }
+        if (scrollN > 0) {
+            var prePage = scrollN, hitPage = scrollHitN;
+            withBrain(function (b) { b.logScrollSum(curPageHref, prePage, hitPage); });
+            scrollN = 0; scrollHitN = 0;
         }
         stats.coldInfo = {};
         stats.struct = {};
@@ -1508,10 +1531,11 @@
     // 不重置则 decide 守卫挡住候选重新登记，返回页的结构/冷启动 hit/miss 全漏记。按 onRoute 口径重置。
     window.addEventListener('pageshow', function (e) {
         if (!e.persisted) return;
+        curPageHref = location.href;
         settled = {}; pageHit = false; clickedHref = null;
         stats.prerendered = {}; stats.prefetched = {}; stats.tapped = {}; stats.scrolled = {};
         stats.cold = {}; stats.coldInfo = {}; stats.struct = {}; stats.structHit = {};
-        structCache = null; scrollPre = {}; scrollN = 0; pageUsed = 0;
+        structCache = null; scrollPre = {}; scrollN = 0; scrollHitN = 0; pageUsed = 0;
         specState.prefetch = []; specState.prerender = [];
         syncSpec();
         schedule();
@@ -1537,12 +1561,13 @@
         lastPath = p;
         flushAllQueues();
         settle(); dropMine();
+        curPageHref = location.href;
         settled = {}; pageHit = false;
         view();
         scheduleSpaPrice();
         stats.prerendered = {}; stats.prefetched = {}; stats.tapped = {}; stats.scrolled = {}; stats.cold = {}; stats.coldInfo = {};
         stats.struct = {}; stats.structHit = {}; structCache = null;
-        scrollPre = {}; scrollN = 0; scrollRecent = []; pageNoPrerender = false; pageUsed = 0;
+        scrollPre = {}; scrollN = 0; scrollHitN = 0; scrollRecent = []; pageNoPrerender = false; pageUsed = 0;
         specState.prefetch = []; specState.prerender = [];
         syncSpec();
         visible.forEach(function (a) { if (!a.isConnected) visible.delete(a); });
@@ -1652,10 +1677,10 @@
 
     // 冷启动结构先验：当库存尚无流程条目时，结合区域/位次与转移概率估算得分，激活冷启动预载
     function coldScore(v, p, trans, from) {
-        var regP = /^(?:main|article|nav|navigation)$/.test(v.region) ? 0.36
-            : /^(?:ul|ol|table|header)$/.test(v.region) ? 0.24 : 0.12;
+        var regP = /^(?:main|article)$/.test(v.region) ? 0.36
+            : /^(?:ul|ol|table)$/.test(v.region) ? 0.24 : 0.12;
         var rkP = v.rank === 'top3' ? 0.22 : (v.rank === 'top10' ? 0.12 : 0.04);
-        return Math.min(0.95, (regP + rkP) * (0.5 + transProb(trans, from, p)));
+        return Math.min(0.95, (regP + rkP) * transMul(trans, from, p));
     }
 
     function decide() {
@@ -1693,7 +1718,7 @@
             if (!flow && !cold) return;
             var v = vecOf(a, u), p = pattern(u), j = b.judge(v, u.href);
             if (j && j.score >= db.th.prefetch) {
-                var fs = Math.min(1, j.score * (0.5 + transProb(trans, from, p)));
+                var fs = Math.min(1, j.score * transMul(trans, from, p));
                 ranked.push({ href: u.href, j: j, score: fs, cold: !flow, bytes: priceOf(price, p) });
             } else if (cold) {
                 var cs = coldScore(v, p, trans, from);
@@ -1774,7 +1799,7 @@
         var got = 0;
         for (var i = 0; i < cand.length && got < PICK && scrollN < CFG.SCROLL_MAX; i++) {
             var h = cand[i].href;
-            if (prefetch(h, true, true)) { scrollPre[h] = 1; got++; scrollN++; }
+            if (prefetch(h, false, true)) { scrollPre[h] = 1; got++; scrollN++; }
         }
         if (got) { withBrain(function (b2) { b2.db.S.pre += got; }); if (CFG.ENABLE_CTX) ctxStat({ pre: got }); }
     }
@@ -1968,12 +1993,18 @@
             var mode = r.mode || 'flow';
             return JSON.stringify({
                 id: r.id || null, date: new Date(r.t).toISOString(), sentence: host + ' ' + path, situation: '预载', mode: mode,
-                base: mode === 'scroll' ? '滚动预取' : (r.tier + ' ' + r.score), base_src: '行为', ring: 'L4', layer: 'L4', same: null,
-                verdict: r.hit ? '胜' : '负', filter: '不触发：行为日志', logic: null, site: host,
+                base: mode === 'scroll' ? '滚动预取' : (mode === 'scrollsum' ? '滚动汇总' : (r.tier + ' ' + r.score)),
+                base_src: '行为', ring: 'L4', layer: 'L4',
+                verdict: mode === 'scrollsum' ? '汇总' : (r.hit ? '胜' : '负'), filter: '不触发：行为日志', site: host,
                 vec: r.key || null, ds: r.ds || null, sim: r.sim === undefined ? null : r.sim,
                 bright: r.b === undefined ? null : r.b, W: r.W || null, th: r.th || null,
                 pre: r.pre === undefined ? null : r.pre,
+                act: r.act || null, rank: r.rank === undefined ? null : r.rank,
+                batch: r.batch || null, ms: r.ms === undefined ? null : r.ms,
                 rel: r.rel || null, why: r.why || null, scope: r.scope || null,
+                prePage: r.prePage === undefined ? null : r.prePage,
+                hitPage: r.hitPage === undefined ? null : r.hitPage,
+                missPage: r.missPage === undefined ? null : r.missPage,
             });
         });
         gmSet(CFG.LASTKEY, { at: Date.now(), day: day, rows: rows });
@@ -2134,29 +2165,71 @@
         }
     } catch (e) { /* ignore */ }
 
+    // v0.10.0：菜单精简 18→8，同类操作合并为一个入口
+    function statusSummary() {
+        var r = pub.report(), c = pub.ctx(), h = pub.heat();
+        var db = load(location.host);
+        return {
+            站点: r.站点,
+            本页: { 命中预载: r.本页命中预载, 滚动预取: r.滚动模式.本页预取, 轻触预取: r.轻触预取, 冷启动预取: r.冷启动预取 },
+            滚动: { 累计预取: r.滚动模式.累计预取, 点击: r.滚动模式.点击, 命中: r.滚动模式.命中, 预取命中率: r.滚动模式.预取命中率 },
+            日志行: r.日志行,
+            开关: { 结构模块: CFG.ENABLE_STRUCT, 实验采集: CFG.ENABLE_HEAT && CFG.ENABLE_CAND && CFG.ENABLE_CTX },
+            结构: r.结构,
+            经验库: { 条目: Object.keys(db.E || {}).length, 维度权重: r.维度权重, 门槛: r.门槛 },
+            情景: c ? { 阶段: c.阶段, 当前判断: c.当前判断 } : null,
+            热区: h ? { 次数: h.n } : null,
+        };
+    }
+    function exportCenter() {
+        var v = prompt('导出内容：\n1 = 今日反馈日志\n2 = 本站候选集\n3 = 全部候选集', '1');
+        if (v === '1') { if (exportLog() === -1) alert('已下载，但日志删除时撞车未落盘，下次导出会含重复行（按 id 去重）'); }
+        else if (v === '2') exportCand();
+        else if (v === '3') exportAllCand();
+    }
+    function restoreCenter() {
+        var v = prompt('恢复内容：\n1 = 上次导出的日志\n2 = 经验库备份文件', '1');
+        if (v === '1') {
+            var n = restoreLastExport();
+            alert(n === -2 ? '写入撞车（别的分页正在写），请稍后重试' : n < 0 ? '没有上次导出备份' : (n === 0 ? '上次导出的行都还在日志里' : '已恢复 ' + n + ' 行到日志'));
+        } else if (v === '2') importMenu();
+    }
+    function toggleStruct() {
+        CFG.ENABLE_STRUCT = !CFG.ENABLE_STRUCT; saveFlags(); structCache = null;
+        alert('结构模块已' + (CFG.ENABLE_STRUCT ? '开启' : '关闭') + '，刷新页面后生效');
+    }
+    function toggleCollect() {
+        var on = !(CFG.ENABLE_HEAT && CFG.ENABLE_CAND && CFG.ENABLE_CTX);
+        CFG.ENABLE_HEAT = CFG.ENABLE_CAND = CFG.ENABLE_CTX = on; saveFlags();
+        if (on) {
+            var needPerm = (window.DeviceOrientationEvent && typeof window.DeviceOrientationEvent.requestPermission === 'function') ||
+                (window.DeviceMotionEvent && typeof window.DeviceMotionEvent.requestPermission === 'function');
+            if (needPerm) requestSensors(); else startSensors();
+        } else stopSensors();
+        alert('实验采集（热区/候选/情景）已' + (on ? '开启' : '关闭') + '，刷新页面后生效');
+    }
+    function markCtxMenu() {
+        var v = prompt('标注当前状态：\n1 = 我在刷手机\n2 = 我在用手机', '1');
+        if (v === '1') { var x = ctxTag('browse'); alert('已记“刷”，此刻判断刷手机概率 ' + x.browse); }
+        else if (v === '2') { var y = ctxTag('task'); alert('已记“用”，此刻刷手机概率 ' + y.browse); }
+    }
+    function clearSiteData() {
+        if (!confirm('将清空 ' + location.host + ' 的学习库、情景、候选与热区登记，不可恢复，继续？')) return;
+        pub.reset(); clearCtx(); pub.clearHeat();
+        gmSet(CFG.CANDKEY + '::' + location.host, null);
+        alert('已清理 ' + location.host);
+    }
+
     try {
         if (typeof GM_registerMenuCommand === 'function') {
-            GM_registerMenuCommand('导出今日反馈（只删已导）', function () { if (exportLog() === -1) alert('已下载，但日志删除时撞车未落盘，下次导出会含重复行（按 id 去重）'); });
-            GM_registerMenuCommand('恢复上次导出（合并回日志）', function () {
-                var n = restoreLastExport();
-                alert(n === -2 ? '写入撞车（别的分页正在写），请稍后重试' : n < 0 ? '没有上次导出备份' : (n === 0 ? '上次导出的行都还在日志里' : '已恢复 ' + n + ' 行到日志'));
-            });
-            GM_registerMenuCommand('备份经验库（换机复原）', backupMenu);
-            GM_registerMenuCommand('恢复经验库（选备份文件）', importMenu);
-            GM_registerMenuCommand('查看预载状态', function () { alert(JSON.stringify(pub.report(), null, 2)); });
-            GM_registerMenuCommand('查看情景层', function () { alert(JSON.stringify(pub.ctx(), null, 2)); });
-            GM_registerMenuCommand('启用传感器（可选）', requestSensors);
-            GM_registerMenuCommand('启用结构模块', function () { CFG.ENABLE_STRUCT = true; saveFlags(); structCache = null; alert('已开启，刷新页面后生效'); });
-            GM_registerMenuCommand('关闭结构模块', function () { CFG.ENABLE_STRUCT = false; saveFlags(); alert('已关闭，刷新页面后生效'); });
-            GM_registerMenuCommand('启用实验采集（热区/候选/情景）', function () { CFG.ENABLE_HEAT = CFG.ENABLE_CAND = CFG.ENABLE_CTX = true; saveFlags(); startSensors(); alert('已开启，刷新页面后全部生效'); });
-            GM_registerMenuCommand('关闭实验采集', function () { CFG.ENABLE_HEAT = CFG.ENABLE_CAND = CFG.ENABLE_CTX = false; saveFlags(); stopSensors(); alert('已关闭，刷新页面后生效'); });
-            GM_registerMenuCommand('清空本站情景登记', function () { clearCtx(); alert('已清空 ' + location.host); });
-            GM_registerMenuCommand('标注：我在刷手机', function () { var x = ctxTag('browse'); alert('已记“刷”，此刻判断刷手机概率 ' + x.browse); });
-            GM_registerMenuCommand('标注：我在用手机', function () { var x = ctxTag('task'); alert('已记“用”，此刻判断刷手机概率 ' + x.browse); });
-            GM_registerMenuCommand('查看点击登记', function () { alert(JSON.stringify(pub.heat() || '暂无登记', null, 2)); });
-            GM_registerMenuCommand('导出候选集', exportCand);
-            GM_registerMenuCommand('导出全部候选集', exportAllCand);
-            GM_registerMenuCommand('重置本站学习库', function () { pub.reset(); alert('已重置 ' + location.host); });
+            GM_registerMenuCommand('① 查看状态', function () { alert(JSON.stringify(statusSummary(), null, 2)); });
+            GM_registerMenuCommand('② 导出数据', exportCenter);
+            GM_registerMenuCommand('③ 备份数据', backupMenu);
+            GM_registerMenuCommand('④ 恢复数据', restoreCenter);
+            GM_registerMenuCommand('⑤ 结构模块：当前' + (CFG.ENABLE_STRUCT ? '开' : '关') + '（点按切换）', toggleStruct);
+            GM_registerMenuCommand('⑥ 实验采集：当前' + ((CFG.ENABLE_HEAT && CFG.ENABLE_CAND && CFG.ENABLE_CTX) ? '开' : '关') + '（点按切换）', toggleCollect);
+            GM_registerMenuCommand('⑦ 标注：刷/用手机', markCtxMenu);
+            GM_registerMenuCommand('⑧ 清理本站数据', clearSiteData);
         }
     } catch (e) { /* ignore */ }
 })();
