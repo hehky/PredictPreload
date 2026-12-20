@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         预测预载·五环版 PredictPreload
 // @namespace    hark.predict-preload
-// @version      0.10.2
-// @description  链接当向量，套五环。v0.9 内部结构模块（默认关）。v0.9.6 短端点补连字符与两词按钮。v0.9.7 修 refreshGeo/结构分页/跨轮限额/幂等。v0.9.8 候选集保留全集并标 ok/why、标题式动作端点不再放行、多分页/剧集高亮按正文优先页码匹配。v0.9.9 bfcache 返回重置本页状态。v0.10.0 菜单 18→8。v0.10.1 导出恢复 rel/why/bright，菜单显示开关状态。v0.10.2 低风险批：scroll 不占 L1 预算/汇总记账/防重复记胜，nav 降权，转移乘子封顶 1.25，ban 下载与认证路径，剥追踪参数，cold miss 只学 Top-1。
+// @version      0.11.0
+// @description  链接当向量，套五环。v0.9 内部结构模块（默认关）。v0.9.6 短端点补连字符与两词按钮。v0.9.7 修 refreshGeo/结构分页/跨轮限额/幂等。v0.9.8 候选集保留全集并标 ok/why、标题式动作端点不再放行、多分页/剧集高亮按正文优先页码匹配。v0.9.9 bfcache 返回重置本页状态。v0.10.0 菜单 18→8。v0.10.1 导出恢复 rel/why/bright，菜单显示开关状态。v0.10.2 低风险批：scroll 不占 L1 预算/汇总记账/防重复记胜，nav 降权，转移乘子封顶 1.25，ban 下载与认证路径，剥追踪参数，cold miss 只学 Top-1。v0.11.0 三天日志批：scroll 单页上限 24→8+站点熔断+停滚 450ms，struct active-sibling 只认剧集/章节/数字序列、rel-next/分页下一页滚过半页才发，flow 激活（每次点击建条目、bright 分母封顶 10、cold 按候选判且 hasFlow 时配额 2），ban /edit/ 子路径与 topic_ad=1，settle 合并一次写库，cold 命中记 mode=cold 不再漏进 flow。
 // @updateURL    https://raw.githubusercontent.com/hehky/PredictPreload/main/PredictPreload.user.js
 // @downloadURL  https://raw.githubusercontent.com/hehky/PredictPreload/main/PredictPreload.user.js
 // @supportURL   https://github.com/hehky/PredictPreload/issues
@@ -70,9 +70,9 @@
         // 双模式
         FLOW_DAYS: 2,                 // 同一网址在不同的几天被点过 → 流程链接
         URL_MAX: 600,                 // 每站最多记多少个网址的点击日期
-        SCROLL_IDLE_MS: 300,          // 滚动停下多久判定为“在看”
+        SCROLL_IDLE_MS: 450,          // 滚动停下多久判定为“在看”
         SCROLL_PICK: 2,               // 滚动模式每次预取几条（低内存/慢网 1 条）
-        SCROLL_MAX: 24,               // 滚动模式每页最多预取几条
+        SCROLL_MAX: 8,               // 滚动模式每页最多预取几条
         WORDS_CAP: 0.35,              // 文字维度权重上限（防止过拟合链接标题）
         ANCHOR_BOOST: 1.25,           // 精确 URL 命中时的独立加分乘子（不与 sim 混加）
         COLD_MIN: 0.32,               // 冷启动结构先验最低预取门槛
@@ -215,7 +215,7 @@
     };
 
     Brain.prototype.bright = function (e) {
-        var t = this.now(), pages = Math.max(1, dec(this.db.pages, t, this.hl));
+        var t = this.now(), pages = Math.min(10, Math.max(1, dec(this.db.pages, t, this.hl)));   // v0.11 分母封顶 10：整站页数稀释曾使 bright 上限 ~0.07、flow 永不触发
         var U = Math.min(1, dec(e.clicks, t, this.hl) / pages);
         var P = (e.confirm + 1) / (e.confirm + e.correct + 2);
         return U * P + (e.n < CFG.EXPLORE_N ? 0.2 * U : 0);
@@ -473,6 +473,8 @@
         if (/\.(?:zip|rar|7z|tar\.gz|tgz|exe|dmg|apk|pdf|mp4|m3u8)$/i.test(u.pathname)) return true;
         if (/^\/(?:api|auth|oauth)(?:\/|$)/i.test(u.pathname)) return true;
         if (/^\/(?:login|signup|sign-up|register|forgot-password|edit)(?:\/|$)/i.test(u.pathname)) return true;
+        if (/\/edit\//i.test(u.pathname)) return true;   // v0.11 子路径编辑页（/owner/repo/edit/main/...）
+        try { if (u.searchParams && u.searchParams.get('topic_ad') === '1') return true; } catch (e) { /* ignore */ }   // 微博广告位
         if (/^\/(?:mail|webmail)\//i.test(u.pathname)) return true;   // 网页邮箱：预取可能把信标为已读
         if (CFG.BAN_URL.test(u.pathname + u.search)) return true;
         var segs = u.pathname.split('/').filter(Boolean), last = segs.length ? segs[segs.length - 1] : '';
@@ -483,11 +485,49 @@
         return hit;
     }
 
+
+    // v0.11 scroll 站点熔断：累计精度太低的站降额/停发（S.pre 累计发起，S.hit 累计命中）
+    function scrollCap(S) {
+        var pre = (S && S.pre) || 0, hit = (S && S.hit) || 0;
+        if (pre >= 300 && hit / pre < 0.01) return 0;
+        if (pre >= 100 && hit / pre < 0.02) return 2;
+        return CFG.SCROLL_MAX;
+    }
+    // v0.11 struct 深度门：短页直接发；长页要滚过半页（视口底边过中线）才发下一页
+    function structDepthOK(scrollY, vh, docH) {
+        if (!vh || !docH) return true;
+        if (docH <= vh * 1.5) return true;
+        return (scrollY + vh) / docH >= 0.5;
+    }
+    // v0.11 active-sibling 只认序列：剧集/章节容器、纯数字差 1、路径仅数字段差 1。
+    // 热搜/排行榜的“下一名”三条都不沾，被挡（0.10.2 日志 struct 0/37 的主因）。
+    function structSiblingOK(actText, sibText, actHref, sibHref, inSeqBox) {
+        if (inSeqBox) return true;
+        var a = (actText || '').replace(/\s+/g, ''), b = (sibText || '').replace(/\s+/g, '');
+        if (/^\d+$/.test(a) && /^\d+$/.test(b) && Math.abs(+a - +b) === 1) return true;
+        try {
+            var pa = new URL(actHref).pathname.split('/'), pb = new URL(sibHref).pathname.split('/');
+            if (pa.length !== pb.length) return false;
+            var diff = 0;
+            for (var i = 0; i < pa.length; i++) {
+                if (pa[i] === pb[i]) continue;
+                diff++;
+                var ma = pa[i].match(/^(.*?)(\d+)(\D*)$/), mb = pb[i].match(/^(.*?)(\d+)(\D*)$/);
+                if (!ma || !mb || ma[1] !== mb[1] || ma[3] !== mb[3]) return false;
+                if (Math.abs(+ma[2] - +mb[2]) !== 1) return false;
+            }
+            return diff === 1;
+        } catch (e) { return false; }
+    }
+    // v0.11 cold 配额：站内已有 flow 时 cold 只补 2 条，不再一刀切关停
+    function coldQuotaFor(hasFlow) { return hasFlow ? 2 : CFG.PREFETCH_MAX; }
+
     var CORE = {
         Brain: Brain, pattern: pattern, words: words, rankBand: rankBand, vecKey: vecKey,
         dimSim: dimSim, weighted: weighted, copy: copy, mergeDb: mergeDb, mergeEntry: mergeEntry,
         anchorKey: anchorKey, transProb: transProb, mergeTrans: mergeTrans, mergePrice: mergePrice,
-        shortEndpointBan: shortEndpointBan, banUrl: banUrl, transMul: transMul, CFG: CFG
+        shortEndpointBan: shortEndpointBan, banUrl: banUrl, transMul: transMul, CFG: CFG,
+        scrollCap: scrollCap, structDepthOK: structDepthOK, structSiblingOK: structSiblingOK, coldQuotaFor: coldQuotaFor
     };
     if (typeof module !== 'undefined' && module.exports && typeof document === 'undefined') { module.exports = CORE; return; }
 
@@ -701,7 +741,7 @@
         return { from: FROM(), region: region(a), pat: pattern(u), words: words(a.textContent || a.getAttribute('aria-label') || ''), rank: rankOf(a) };
     }
 
-    var stats = { prerendered: {}, prefetched: {}, tapped: {}, scrolled: {}, cold: {}, coldInfo: {}, struct: {}, structHit: {}, served: false };
+    var stats = { prerendered: {}, prefetched: {}, tapped: {}, scrolled: {}, cold: {}, coldInfo: {}, struct: {}, structHit: {}, structPending: {}, served: false };
     var preds = {};
     var settled = {};
     var clickedHref = null;
@@ -764,15 +804,13 @@
         var hitPred = false, scrollHit = false, cold = !!stats.cold[u.href];
         withBrain(function (b) {
             hitPred = false; scrollHit = false;   // 每次重试前归零，保证幂等
-            var flow = b.seen(u.href, day);
-            if (flow) { b.click(v, u.href); if (consume(b, u.href)) hitPred = true; }
-            else {
-                if (consume(b, u.href)) hitPred = true;
-                if (!cold) { scrollHit = !!(scrollPre && scrollPre[u.href]); b.logScroll(u.href, scrollHit); }
-            }
+            var flow = b.seen(u.href, day);   // seen 只记天数判 flow 加成；建条目不再等跨天（v0.11 flow 激活）
+            b.click(v, u.href);   // 每次点击都建/更新条目；withBrain 重试在新读的 db 上重跑，只有提交那次落盘，不重复计数
+            if (consume(b, u.href)) hitPred = true;
+            if (!flow && !cold) { scrollHit = !!(scrollPre && scrollPre[u.href]); b.logScroll(u.href, scrollHit); }
             if (cold && !hitPred && stats.coldInfo[u.href]) {
                 var ci = stats.coldInfo[u.href];
-                if (ci.j) { b.learn(ci.j, true); b.logOutcome(ci.j, true, u.href); }
+                if (ci.j) { b.learn(ci.j, true); b.logOutcome(Object.assign({}, ci.j, { mode: 'cold' }), true, u.href); }   // v0.11 ci.j 无 mode，曾默认记 flow 漏账
                 else b.logOutcome({ key: 'cold', ds: null, sim: ci.score, b: 0, score: ci.score, tier: '冷启动', mode: 'cold' }, true, u.href);
             }
             if (stats.struct[u.href]) {
@@ -1274,20 +1312,27 @@
                 var actLink = (act.tagName === 'A' && act.href) ? act
                     : (act.closest('a[href]') || act.querySelector('a[href]'));
                 var box = actLink && actLink.closest(STRUCT_BOX_SEL);
+                // v0.11 序列容器判定：剧集/章节/播放列表内才无条件认 sibling；普通列表（热搜/排行）走数字序列校验
+                var inSeqBox = !!(act.closest('[class*="playlist"], [class*="episode"], [class*="chapter"]') ||
+                    (box && box.closest && box.closest('[class*="playlist"], [class*="episode"], [class*="chapter"]')));
+                var sibOK = function (sib) {
+                    return sib && structSiblingOK(act.textContent, sib.textContent,
+                        actLink ? actLink.href : location.href, sib.href, inSeqBox);
+                };
                 if (actLink && box) {
                     var ls = box.querySelectorAll('a[href]'), idx = -1, k;
                     for (k = 0; k < ls.length; k++) if (ls[k] === actLink) { idx = k; break; }
                     if (idx >= 0) {
-                        if (ls[idx + 1]) structAdd(map, order, ls[idx + 1].href, 'next', 0.7, 'active-sibling', ls[idx + 1]);
-                        if (ls[idx - 1]) structAdd(map, order, ls[idx - 1].href, 'prev', 0.7, 'active-sibling', ls[idx - 1]);
+                        if (sibOK(ls[idx + 1])) structAdd(map, order, ls[idx + 1].href, 'next', 0.7, 'active-sibling', ls[idx + 1]);
+                        if (sibOK(ls[idx - 1])) structAdd(map, order, ls[idx - 1].href, 'prev', 0.7, 'active-sibling', ls[idx - 1]);
                     }
                 } else if (!actLink) {
                     // 兼容分页当前页为 <li class="active"><span>2</span></li> 或 <span aria-current="page">2</span>
                     var curLi = act.closest('li') || act;
                     var pickA = function (node) { return !node ? null : (node.tagName === 'A' && node.href ? node : node.querySelector('a[href]')); };
                     var nA = pickA(curLi.nextElementSibling), pA = pickA(curLi.previousElementSibling);
-                    if (nA) structAdd(map, order, nA.href, 'next', 0.7, 'active-sibling', nA);
-                    if (pA) structAdd(map, order, pA.href, 'prev', 0.7, 'active-sibling', pA);
+                    if (sibOK(nA)) structAdd(map, order, nA.href, 'next', 0.7, 'active-sibling', nA);
+                    if (sibOK(pA)) structAdd(map, order, pA.href, 'prev', 0.7, 'active-sibling', pA);
                 }
             }
             var arr = (typeof visible !== 'undefined' && visible) ? Array.from(visible) : [];
@@ -1424,19 +1469,26 @@
         var miss = Object.keys(preds).filter(function (h) { return h !== clickedHref; });
         // 避免“一页多预测必然惩罚”：若本页至少命中 1 次预测，不再惩罚同页其余未点击项；
         // 若完全未命中，也只惩罚得分最高的 Top-1 预测项，避免连坐拉黑次要导航链接
+        var topMiss = null;
         if (miss.length && !pageHit && clickedHref) {   // 无点击选择（关页/后退）不判负，避免标签噪声
             miss.sort(function (a, b) { return (preds[b].score || 0) - (preds[a].score || 0); });
-            var topMiss = miss[0];
-            withBrain(function (b) {
-                settled[topMiss] = 1;
-                b.learn(preds[topMiss], false);
-                b.logOutcome(preds[topMiss], false, topMiss);
-            });
+            topMiss = miss[0];
         }
+        var coldMiss = [], structMiss = [];
         if (clickedHref) {
-            var coldMiss = Object.keys(stats.coldInfo || {}).filter(function (h) { return h !== clickedHref; });
-            var structMiss = Object.keys(stats.struct || {}).filter(function (h) { return h !== clickedHref && !stats.structHit[h]; });
-            if (coldMiss.length || structMiss.length) withBrain(function (b) {
+            coldMiss = Object.keys(stats.coldInfo || {}).filter(function (h) { return h !== clickedHref; });
+            structMiss = Object.keys(stats.struct || {}).filter(function (h) { return h !== clickedHref && !stats.structHit[h]; });
+        }
+        var prePage = scrollN, hitPage = scrollHitN;
+        // v0.11 三处记账合并一次 withBrain：pagehide 时不再串行重写整站库+日志三遍。
+        // 回调在重试时于新读 db 上重跑，settled[topMiss] 重复赋值无害；只有提交那次落盘。
+        if (topMiss || coldMiss.length || structMiss.length || prePage > 0) {
+            withBrain(function (b) {
+                if (topMiss) {
+                    settled[topMiss] = 1;
+                    b.learn(preds[topMiss], false);
+                    b.logOutcome(preds[topMiss], false, topMiss);
+                }
                 var topCold = coldMiss.slice().sort(function (x, y) { return (stats.coldInfo[y].score || 0) - (stats.coldInfo[x].score || 0); })[0];
                 coldMiss.forEach(function (h) {
                     var ci = stats.coldInfo[h];
@@ -1450,16 +1502,14 @@
                         tier: '结构', mode: 'struct', rel: st.rel, why: st.why, scope: 'choice'
                     }, false, h);
                 });
+                if (prePage > 0) b.logScrollSum(curPageHref, prePage, hitPage);
             });
-        }
-        if (scrollN > 0) {
-            var prePage = scrollN, hitPage = scrollHitN;
-            withBrain(function (b) { b.logScrollSum(curPageHref, prePage, hitPage); });
-            scrollN = 0; scrollHitN = 0;
+            if (brainCommitted && prePage > 0) { scrollN = 0; scrollHitN = 0; }
         }
         stats.coldInfo = {};
         stats.struct = {};
         stats.structHit = {};
+        stats.structPending = {};   // 未发出的 pending 不进分母、不记账
         Object.keys(preds).forEach(function (h) { settled[h] = 1; delete preds[h]; });
         clickedHref = null;
     }
@@ -1534,7 +1584,7 @@
         curPageHref = location.href;
         settled = {}; pageHit = false; clickedHref = null;
         stats.prerendered = {}; stats.prefetched = {}; stats.tapped = {}; stats.scrolled = {};
-        stats.cold = {}; stats.coldInfo = {}; stats.struct = {}; stats.structHit = {};
+        stats.cold = {}; stats.coldInfo = {}; stats.struct = {}; stats.structHit = {}; stats.structPending = {};
         structCache = null; scrollPre = {}; scrollN = 0; scrollHitN = 0; pageUsed = 0;
         specState.prefetch = []; specState.prerender = [];
         syncSpec();
@@ -1566,7 +1616,7 @@
         view();
         scheduleSpaPrice();
         stats.prerendered = {}; stats.prefetched = {}; stats.tapped = {}; stats.scrolled = {}; stats.cold = {}; stats.coldInfo = {};
-        stats.struct = {}; stats.structHit = {}; structCache = null;
+        stats.struct = {}; stats.structHit = {}; stats.structPending = {}; structCache = null;
         scrollPre = {}; scrollN = 0; scrollHitN = 0; scrollRecent = []; pageNoPrerender = false; pageUsed = 0;
         specState.prefetch = []; specState.prerender = [];
         syncSpec();
@@ -1683,6 +1733,28 @@
         return Math.min(0.95, (regP + rkP) * transMul(trans, from, p));
     }
 
+    function structDepthOKNow() {
+        var vh = window.innerHeight || document.documentElement.clientHeight || 0;
+        var docH = Math.max(document.documentElement.scrollHeight || 0,
+            (document.body && document.body.scrollHeight) || 0);
+        return structDepthOK(window.scrollY || 0, vh, docH);
+    }
+    // v0.11 深度门暂存的 struct next：滚过半页后由 scrollPick 补发；发出才进 stats.struct 分母
+    function fireStructPending() {
+        if (!CFG.ENABLE_STRUCT || !structDepthOKNow()) return;
+        var sc = Object.keys(stats.struct).length;
+        Object.keys(stats.structPending).forEach(function (href) {
+            if (sc >= 2) return;
+            var c = stats.structPending[href], u;
+            try { u = new URL(href, location.href); } catch (e) { delete stats.structPending[href]; return; }
+            if (!structUrlOK(u) || preds[href] || settled[href] || stats.prefetched[href] ||
+                stats.prerendered[href] || stats.struct[href] || stats.tapped[href] ||
+                (stats.scrolled && stats.scrolled[href])) { delete stats.structPending[href]; return; }
+            if (prefetch(href)) { stats.struct[href] = c; sc++; }
+            delete stats.structPending[href];
+        });
+    }
+
     function decide() {
         if (saveData || document.prerendering || document.visibilityState !== 'visible') return;
         // 在 400ms 决策时即同步评估情景，避免 800ms 的 scrollPick 滞后导致误触发 prerender
@@ -1692,13 +1764,16 @@
         }
         var struct = getStructure();
         var db = load(location.host), b = new Brain(db, Date.now, HL), seen = {}, ranked = [];
-        var cold = !b.hasFlow();
+        var coldQuota = coldQuotaFor(b.hasFlow());   // v0.11 不再 hasFlow 一刀切关 cold：按候选判，hasFlow 时 cold 配额 2
         var from = FROM(), trans = loadTrans(), price = loadPrice();
         if (struct) {
             // 跨轮统计本页已占结构名额与是否已存在 next，防二次 decide 漏放 prev 或超额
             var sc = Object.keys(stats.struct).length, hasStructNext = false;
             Object.keys(stats.struct).forEach(function (k) {
                 if (stats.struct[k] && stats.struct[k].rel === 'next') hasStructNext = true;
+            });
+            Object.keys(stats.structPending).forEach(function (k) {
+                if (stats.structPending[k] && stats.structPending[k].rel === 'next') hasStructNext = true;
             });
             struct.candidates.forEach(function (c) {
                 if (sc >= 2 || c.conf < CFG.STRUCT_CONF_MIN) return;
@@ -1707,7 +1782,11 @@
                 try { u = new URL(c.href, location.href); } catch (e) { return; }
                 if (!structUrlOK(u)) return;
                 if (preds[u.href] || settled[u.href] || stats.prefetched[u.href] || stats.prerendered[u.href] || stats.struct[u.href] || stats.tapped[u.href] || (stats.scrolled && stats.scrolled[u.href])) return;
-                if (prefetch(u.href)) { stats.struct[u.href] = c; sc++; if (c.rel === 'next') hasStructNext = true; }
+                // v0.11 rel-next/分页下一页深度门：没滚过半页先暂存（不占名额、不进分母），scrollPick 补发；prev 照发但仍被 next（含暂存）挡
+                if (c.rel === 'next' && (c.why === 'rel-next' || c.why === 'pagination') && !structDepthOKNow()) {
+                    stats.structPending[u.href] = c; hasStructNext = true; return;
+                }
+                if (prefetch(u.href)) { stats.struct[u.href] = c; delete stats.structPending[u.href]; sc++; if (c.rel === 'next') hasStructNext = true; }
             });
         }
         visible.forEach(function (a) {
@@ -1715,12 +1794,11 @@
             if (!u || seen[u.href]) return;
             seen[u.href] = 1;
             var flow = b.isFlow(u.href);
-            if (!flow && !cold) return;
             var v = vecOf(a, u), p = pattern(u), j = b.judge(v, u.href);
             if (j && j.score >= db.th.prefetch) {
                 var fs = Math.min(1, j.score * transMul(trans, from, p));
                 ranked.push({ href: u.href, j: j, score: fs, cold: !flow, bytes: priceOf(price, p) });
-            } else if (cold) {
+            } else if (!flow) {
                 var cs = coldScore(v, p, trans, from);
                 if (cs >= Math.max(CFG.COLD_MIN, db.th.prefetch)) {
                     ranked.push({ href: u.href, j: null, score: cs, cold: true, bytes: priceOf(price, p) });
@@ -1729,6 +1807,7 @@
         });
         ranked.sort(function (x, y) { return y.score - x.score; });
         var pr = Object.keys(stats.prerendered).length, pf = Object.keys(stats.prefetched).length;
+        var coldUsed = Object.keys(stats.coldInfo).length;   // 跨 decide 轮累计 cold 已占配额
         var prMax = pageNoPrerender ? 0 : LIMITS.prerender;
         var budget = LIMITS.prerender + LIMITS.prefetch;
         ranked.forEach(function (r) {
@@ -1736,7 +1815,7 @@
             // 已被 struct 接管的链接不再并入 flow/cold，避免重复预载与双份日志记账
             if (preds[href] || settled[href] || stats.struct[href]) return;
             if (r.cold) {
-                if (pf < LIMITS.prefetch && prefetch(href)) { pf++; stats.cold[href] = 1; stats.coldInfo[href] = { score: r.score, j: r.j }; }
+                if (coldUsed < coldQuota && pf < LIMITS.prefetch && prefetch(href)) { pf++; coldUsed++; stats.cold[href] = 1; stats.coldInfo[href] = { score: r.score, j: r.j }; }
                 return;
             }
             var hot = r.score >= db.th.prerender && r.j.tier !== '候选';
@@ -1764,7 +1843,7 @@
     function scrollPick() {
         refreshGeo();   // 停滚时刷新可见几何快照，供候选集采集
         if (saveData || document.prerendering || document.visibilityState !== 'visible') return;
-        if (scrollN >= CFG.SCROLL_MAX) return;
+        fireStructPending();   // v0.11 滚过半页补发暂存的 struct next（与 scroll 熔断无关）
         var vh = window.innerHeight || document.documentElement.clientHeight, target = vh * (0.5 + 0.15 * dir);
         var vw = window.innerWidth || document.documentElement.clientWidth || 1, tx = null, band = false;
         if (CFG.ENABLE_CTX && ARM === 'A') {
@@ -1783,6 +1862,8 @@
             }
         }
         var db = load(location.host), b = new Brain(db, Date.now, HL), cand = [], seen = {};
+        var cap = scrollCap(b.db.S);   // v0.11 单页上限 8，低精度站熔断降额/停发
+        if (scrollN >= cap) return;
         visible.forEach(function (a) {
             var u = linkURL(a);
             if (!u || seen[u.href] || scrollPre[u.href] || b.isFlow(u.href)) return;
@@ -1797,7 +1878,7 @@
         });
         cand.sort(function (x, y) { return x.d - y.d; });
         var got = 0;
-        for (var i = 0; i < cand.length && got < PICK && scrollN < CFG.SCROLL_MAX; i++) {
+        for (var i = 0; i < cand.length && got < PICK && scrollN < cap; i++) {
             var h = cand[i].href;
             if (prefetch(h, false, true)) { scrollPre[h] = 1; got++; scrollN++; }
         }
