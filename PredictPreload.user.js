@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         预测预载·五环版 PredictPreload
 // @namespace    hark.predict-preload
-// @version      0.11.0
-// @description  链接当向量，套五环。v0.9 内部结构模块（默认关）。v0.9.6 短端点补连字符与两词按钮。v0.9.7 修 refreshGeo/结构分页/跨轮限额/幂等。v0.9.8 候选集保留全集并标 ok/why、标题式动作端点不再放行、多分页/剧集高亮按正文优先页码匹配。v0.9.9 bfcache 返回重置本页状态。v0.10.0 菜单 18→8。v0.10.1 导出恢复 rel/why/bright，菜单显示开关状态。v0.10.2 低风险批：scroll 不占 L1 预算/汇总记账/防重复记胜，nav 降权，转移乘子封顶 1.25，ban 下载与认证路径，剥追踪参数，cold miss 只学 Top-1。v0.11.0 三天日志批：scroll 单页上限 24→8+站点熔断+停滚 450ms，struct active-sibling 只认剧集/章节/数字序列、rel-next/分页下一页滚过半页才发，flow 激活（每次点击建条目、bright 分母封顶 10、cold 按候选判且 hasFlow 时配额 2），ban /edit/ 子路径与 topic_ad=1，settle 合并一次写库，cold 命中记 mode=cold 不再漏进 flow。
+// @version      0.11.1
+// @license      MIT
 // @updateURL    https://raw.githubusercontent.com/hehky/PredictPreload/main/PredictPreload.user.js
 // @downloadURL  https://raw.githubusercontent.com/hehky/PredictPreload/main/PredictPreload.user.js
 // @supportURL   https://github.com/hehky/PredictPreload/issues
+// @description  链接当向量，套五环。v0.9 内部结构模块（默认关）。v0.9.6 短端点补连字符与两词按钮。v0.9.7 修 refreshGeo/结构分页/跨轮限额/幂等。v0.9.8 候选集保留全集并标 ok/why、标题式动作端点不再放行、多分页/剧集高亮按正文优先页码匹配。v0.9.9 bfcache 返回重置本页状态。v0.10.0 菜单 18→8。v0.10.1 导出恢复 rel/why/bright，菜单显示开关状态。v0.10.2 低风险批：scroll 不占 L1 预算/汇总记账/防重复记胜，nav 降权，转移乘子封顶 1.25，ban 下载与认证路径，剥追踪参数，cold miss 只学 Top-1。v0.11.0 三天日志批：scroll 单页上限 24→8+站点熔断+停滚 450ms，struct active-sibling 只认剧集/章节/数字序列、rel-next/分页下一页滚过半页才发，flow 激活（每次点击建条目、bright 分母封顶 10、cold 按候选判且 hasFlow 时配额 2），ban /edit/ 子路径与 topic_ad=1，settle 合并一次写库，cold 命中记 mode=cold 不再漏进 flow。v0.11.1 日志批二：cold 站点熔断带锁存（累计≥30 且精度<8% 触发，7 天冷却内只放行 sim≥0.5，被挡记 coldfuse 汇总行）、同路径模板 cold 每页限额 2、struct 候选剥 seed/_ 随机参数且点击按清洗后 URL 记 hit。
 // @match        *://*/*
 // @exclude      *://*.alipay.com/*
 // @exclude      *://*.paypal.com/*
@@ -190,6 +191,7 @@
         db.hist = db.hist || { hit: 0, miss: 0 };
         db.U = db.U || {};                 // 网址 → 被点过的日期（最多记 FLOW_DAYS 个不同日）
         db.S = db.S || { pre: 0, hit: 0, click: 0 };   // 滚动模式统计
+        db.C = db.C || { n: 0, hit: 0, fuseUntil: 0, blk: 0 };   // v0.11.1 cold 累计与站点熔断锁存
         if (db.ver !== 5) {
             db.th = { prerender: 0.35, prefetch: 0.12 }; db.hist = { hit: 0, miss: 0 };
             if (db.W && db.W.words > CFG.WORDS_CAP) db.W.words = CFG.WORDS_CAP;
@@ -321,6 +323,12 @@
         }
     };
 
+    // v0.11.1 cold 熔断被挡汇总行：prePage=被挡数，hitPage=其中被用户点开数（误挡），missPage=真省下数
+    Brain.prototype.logColdFuse = function (href, blocked, wouldHit) {
+        var L = this.db.log = this.db.log || [];
+        L.push({ id: uid(), t: this.now(), href: href, mode: 'coldfuse', hit: wouldHit > 0, scope: 'choice', prePage: blocked, hitPage: wouldHit, missPage: Math.max(0, blocked - wouldHit) });
+    };
+
     Brain.prototype.logOutcome = function (pred, hit, href) {
         var L = this.db.log = this.db.log || [];
         L.push({ id: uid(), t: this.now(), href: href, key: pred.key, ds: pred.ds, sim: +pred.sim.toFixed(3), b: +pred.b.toFixed(3), score: +pred.score.toFixed(3), tier: pred.tier, hit: hit, mode: pred.mode || 'flow', rel: pred.rel || null, why: pred.why || null, scope: pred.scope || null, W: copy(this.db.W), th: copy(this.db.th) });
@@ -389,6 +397,8 @@
             E: {},
             U: {},
             S: { pre: num(Smain.pre), hit: num(Smain.hit), click: num(Smain.click) },
+            C: (function () { var ca = A.C || {}, cb = B.C || {}, cm = num(cb.fuseUntil) > num(ca.fuseUntil) ? cb : ca;
+                return { n: num(cm.n), hit: num(cm.hit), fuseUntil: num(cm.fuseUntil), blk: Math.max(num(ca.blk), num(cb.blk)) }; })(),
             ver: 5,
         };
         [A.U || {}, B.U || {}].forEach(function (m) {
@@ -521,13 +531,33 @@
     }
     // v0.11 cold 配额：站内已有 flow 时 cold 只补 2 条，不再一刀切关停
     function coldQuotaFor(hasFlow) { return hasFlow ? 2 : CFG.PREFETCH_MAX; }
+    // v0.11.1 cold 站点熔断：累计候选≥30 且精度<8% 触发；锁存到 fuseUntil，精度回升不自动解除
+    // （回放证明不锁存会振荡：挡下 miss 后精度回升→解除→再放低分）。触发时计数清零开新纪元，
+    // 冷却期内只放行高分候选、其结果计入新纪元；冷却结束若新纪元仍≥30 且<8% 才再触发。
+    var COLD_FUSE_MS = 7 * 864e5;
+    function coldFuseCheck(C, now) {
+        if (!C) return false;
+        if (num(C.fuseUntil) > now) return true;
+        return num(C.n) >= 30 && num(C.hit) / num(C.n) < 0.08;
+    }
+    // v0.11.1 同路径模板：数字段归一化（/voddetail/123.html → /voddetail/#.html）
+    function pathTpl(pathname) { return String(pathname || '').replace(/\d+/g, '#'); }
+    // v0.11.1 struct 随机参数清洗：只剥 seed 与 _（时间戳），ad/t 等可能有语义的不动
+    function cleanStructHref(href) {
+        try {
+            var u = new URL(href, (typeof location !== 'undefined') ? location.href : undefined);
+            u.searchParams.delete('seed'); u.searchParams.delete('_');
+            return u.href;
+        } catch (e) { return href; }
+    }
 
     var CORE = {
         Brain: Brain, pattern: pattern, words: words, rankBand: rankBand, vecKey: vecKey,
         dimSim: dimSim, weighted: weighted, copy: copy, mergeDb: mergeDb, mergeEntry: mergeEntry,
         anchorKey: anchorKey, transProb: transProb, mergeTrans: mergeTrans, mergePrice: mergePrice,
         shortEndpointBan: shortEndpointBan, banUrl: banUrl, transMul: transMul, CFG: CFG,
-        scrollCap: scrollCap, structDepthOK: structDepthOK, structSiblingOK: structSiblingOK, coldQuotaFor: coldQuotaFor
+        scrollCap: scrollCap, structDepthOK: structDepthOK, structSiblingOK: structSiblingOK, coldQuotaFor: coldQuotaFor,
+        coldFuseCheck: coldFuseCheck, pathTpl: pathTpl, cleanStructHref: cleanStructHref
     };
     if (typeof module !== 'undefined' && module.exports && typeof document === 'undefined') { module.exports = CORE; return; }
 
@@ -741,7 +771,7 @@
         return { from: FROM(), region: region(a), pat: pattern(u), words: words(a.textContent || a.getAttribute('aria-label') || ''), rank: rankOf(a) };
     }
 
-    var stats = { prerendered: {}, prefetched: {}, tapped: {}, scrolled: {}, cold: {}, coldInfo: {}, struct: {}, structHit: {}, structPending: {}, served: false };
+    var stats = { prerendered: {}, prefetched: {}, tapped: {}, scrolled: {}, cold: {}, coldInfo: {}, coldTpl: {}, coldBlocked: {}, coldBlockedHit: 0, struct: {}, structHit: {}, structPending: {}, served: false };
     var preds = {};
     var settled = {};
     var clickedHref = null;
@@ -799,7 +829,9 @@
     function hitClick(a, u) {
         if (lastHitClick.href === u.href && Date.now() - lastHitClick.t < 1500) return;
         recordTrans(FROM(), pattern(u));
-        if (stats.struct[u.href]) stats.structHit[u.href] = 1;
+        var skey = cleanStructHref(u.href);   // v0.11.1 点击带 seed/_ 原链接也对上清洗后的 struct 候选
+        if (stats.struct[skey]) stats.structHit[skey] = 1;
+        if (stats.coldBlocked[u.href]) { stats.coldBlockedHit++; delete stats.coldBlocked[u.href]; }   // 熔断误挡：被挡候选被点开
         var v = vecOf(a, u), day = localDay();
         var hitPred = false, scrollHit = false, cold = !!stats.cold[u.href];
         withBrain(function (b) {
@@ -809,12 +841,13 @@
             if (consume(b, u.href)) hitPred = true;
             if (!flow && !cold) { scrollHit = !!(scrollPre && scrollPre[u.href]); b.logScroll(u.href, scrollHit); }
             if (cold && !hitPred && stats.coldInfo[u.href]) {
+                b.db.C.n++; b.db.C.hit++;   // v0.11.1 cold 熔断累计（与日志分母同口径：做出选择的候选）
                 var ci = stats.coldInfo[u.href];
                 if (ci.j) { b.learn(ci.j, true); b.logOutcome(Object.assign({}, ci.j, { mode: 'cold' }), true, u.href); }   // v0.11 ci.j 无 mode，曾默认记 flow 漏账
                 else b.logOutcome({ key: 'cold', ds: null, sim: ci.score, b: 0, score: ci.score, tier: '冷启动', mode: 'cold' }, true, u.href);
             }
-            if (stats.struct[u.href]) {
-                var st = stats.struct[u.href];
+            if (stats.struct[skey]) {
+                var st = stats.struct[skey];
                 b.logOutcome({
                     key: 'struct', ds: null, sim: +st.conf, b: 0, score: +st.conf,
                     tier: '结构', mode: 'struct', rel: st.rel, why: st.why, scope: 'choice'
@@ -826,7 +859,7 @@
             if (scrollPre && scrollPre[u.href]) { scrollHitN++; delete scrollPre[u.href]; }
         }
         if (brainCommitted && cold) delete stats.coldInfo[u.href];
-        if (brainCommitted && stats.struct[u.href]) delete stats.struct[u.href];   // 结构命中已落日志，销账防重复
+        if (brainCommitted && stats.struct[skey]) delete stats.struct[skey];   // 结构命中已落日志，销账防重复
         if (!brainCommitted) return;   // 写库失败：不销账，保证下次还能再学
         if (hitPred) { delete preds[u.href]; settled[u.href] = 1; pageHit = true; }
         if (!cold && CFG.ENABLE_CTX) ctxStat({ click: 1, hit: scrollHit ? 1 : 0 });
@@ -1245,7 +1278,7 @@
             if (txt && txt.length <= 24 && CFG.BAN_TEXT.test(txt)) return;
         }
         var u;
-        try { u = new URL(href, location.href); } catch (e) { return; }
+        try { u = new URL(cleanStructHref(href), location.href); } catch (e) { return; }   // v0.11.1 剥 seed/_ 后再登记/预取
         if (!structUrlOK(u)) return;
         var prev = map[u.href];
         if (!prev) {
@@ -1480,9 +1513,10 @@
             structMiss = Object.keys(stats.struct || {}).filter(function (h) { return h !== clickedHref && !stats.structHit[h]; });
         }
         var prePage = scrollN, hitPage = scrollHitN;
+        var fuseBlocked = Object.keys(stats.coldBlocked).length + stats.coldBlockedHit;   // v0.11.1 本页熔断被挡总数
         // v0.11 三处记账合并一次 withBrain：pagehide 时不再串行重写整站库+日志三遍。
         // 回调在重试时于新读 db 上重跑，settled[topMiss] 重复赋值无害；只有提交那次落盘。
-        if (topMiss || coldMiss.length || structMiss.length || prePage > 0) {
+        if (topMiss || coldMiss.length || structMiss.length || prePage > 0 || fuseBlocked > 0) {
             withBrain(function (b) {
                 if (topMiss) {
                     settled[topMiss] = 1;
@@ -1491,6 +1525,7 @@
                 }
                 var topCold = coldMiss.slice().sort(function (x, y) { return (stats.coldInfo[y].score || 0) - (stats.coldInfo[x].score || 0); })[0];
                 coldMiss.forEach(function (h) {
+                    b.db.C.n++;   // v0.11.1 cold 熔断累计分母（miss 照记，不抑制）
                     var ci = stats.coldInfo[h];
                     b.logOutcome({ key: ci.j ? ci.j.key : 'cold', ds: ci.j ? ci.j.ds : null, sim: ci.j ? ci.j.sim : ci.score, b: ci.j ? ci.j.b : 0, score: ci.score, tier: ci.j ? ci.j.tier : '冷启动', mode: 'cold' }, false, h);
                     if (h === topCold && ci.j && ci.j.ds) b.learn(ci.j, false);
@@ -1503,10 +1538,12 @@
                     }, false, h);
                 });
                 if (prePage > 0) b.logScrollSum(curPageHref, prePage, hitPage);
+                if (fuseBlocked > 0) { b.db.C.blk += fuseBlocked; b.logColdFuse(curPageHref, fuseBlocked, stats.coldBlockedHit); }
             });
             if (brainCommitted && prePage > 0) { scrollN = 0; scrollHitN = 0; }
         }
         stats.coldInfo = {};
+        stats.coldBlocked = {}; stats.coldBlockedHit = 0;
         stats.struct = {};
         stats.structHit = {};
         stats.structPending = {};   // 未发出的 pending 不进分母、不记账
@@ -1584,7 +1621,7 @@
         curPageHref = location.href;
         settled = {}; pageHit = false; clickedHref = null;
         stats.prerendered = {}; stats.prefetched = {}; stats.tapped = {}; stats.scrolled = {};
-        stats.cold = {}; stats.coldInfo = {}; stats.struct = {}; stats.structHit = {}; stats.structPending = {};
+        stats.cold = {}; stats.coldInfo = {}; stats.coldTpl = {}; stats.coldBlocked = {}; stats.coldBlockedHit = 0; stats.struct = {}; stats.structHit = {}; stats.structPending = {};
         structCache = null; scrollPre = {}; scrollN = 0; scrollHitN = 0; pageUsed = 0;
         specState.prefetch = []; specState.prerender = [];
         syncSpec();
@@ -1765,6 +1802,15 @@
         var struct = getStructure();
         var db = load(location.host), b = new Brain(db, Date.now, HL), seen = {}, ranked = [];
         var coldQuota = coldQuotaFor(b.hasFlow());   // v0.11 不再 hasFlow 一刀切关 cold：按候选判，hasFlow 时 cold 配额 2
+        var coldFused = coldFuseCheck(b.db.C, Date.now());
+        if (coldFused && !(b.db.C.fuseUntil > Date.now())) {
+            // 新触发：锁存 7 天 + 计数清零开新纪元，落盘（只在触发这一轮写一次）
+            withBrain(function (b2) {
+                if (coldFuseCheck(b2.db.C, Date.now()) && !(b2.db.C.fuseUntil > Date.now())) {
+                    b2.db.C.fuseUntil = Date.now() + COLD_FUSE_MS; b2.db.C.n = 0; b2.db.C.hit = 0;
+                }
+            });
+        }
         var from = FROM(), trans = loadTrans(), price = loadPrice();
         if (struct) {
             // 跨轮统计本页已占结构名额与是否已存在 next，防二次 decide 漏放 prev 或超额
@@ -1815,7 +1861,10 @@
             // 已被 struct 接管的链接不再并入 flow/cold，避免重复预载与双份日志记账
             if (preds[href] || settled[href] || stats.struct[href]) return;
             if (r.cold) {
-                if (coldUsed < coldQuota && pf < LIMITS.prefetch && prefetch(href)) { pf++; coldUsed++; stats.cold[href] = 1; stats.coldInfo[href] = { score: r.score, j: r.j }; }
+                if (coldFused && r.score < 0.5) { stats.coldBlocked[href] = r.score; return; }   // v0.11.1 熔断锁存期只放行 sim≥0.5，被挡记账
+                var tpl = pathTpl(new URL(href).pathname);
+                if ((stats.coldTpl[tpl] || 0) >= 2) return;   // v0.11.1 同路径模板每页限额 2（ranked 已按分排序，留前 2）
+                if (coldUsed < coldQuota && pf < LIMITS.prefetch && prefetch(href)) { pf++; coldUsed++; stats.coldTpl[tpl] = (stats.coldTpl[tpl] || 0) + 1; stats.cold[href] = 1; stats.coldInfo[href] = { score: r.score, j: r.j }; }
                 return;
             }
             var hot = r.score >= db.th.prerender && r.j.tier !== '候选';
@@ -2074,9 +2123,9 @@
             var mode = r.mode || 'flow';
             return JSON.stringify({
                 id: r.id || null, date: new Date(r.t).toISOString(), sentence: host + ' ' + path, situation: '预载', mode: mode,
-                base: mode === 'scroll' ? '滚动预取' : (mode === 'scrollsum' ? '滚动汇总' : (r.tier + ' ' + r.score)),
+                base: mode === 'scroll' ? '滚动预取' : (mode === 'scrollsum' ? '滚动汇总' : (mode === 'coldfuse' ? 'cold熔断被挡' : (r.tier + ' ' + r.score))),
                 base_src: '行为', ring: 'L4', layer: 'L4',
-                verdict: mode === 'scrollsum' ? '汇总' : (r.hit ? '胜' : '负'), filter: '不触发：行为日志', site: host,
+                verdict: (mode === 'scrollsum' || mode === 'coldfuse') ? '汇总' : (r.hit ? '胜' : '负'), filter: '不触发：行为日志', site: host,
                 vec: r.key || null, ds: r.ds || null, sim: r.sim === undefined ? null : r.sim,
                 bright: r.b === undefined ? null : r.b, W: r.W || null, th: r.th || null,
                 pre: r.pre === undefined ? null : r.pre,
